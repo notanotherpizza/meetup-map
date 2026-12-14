@@ -15,7 +15,7 @@ import os
 import colorsys
 import shutil
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 
 import httpx
@@ -29,6 +29,10 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
 DOCS_DIR = Path("docs")
 PLACE_BOUNDS_CACHE = Path("map/place_bounds_cache.json")
+EVENTS_DIR = DOCS_DIR / "data" / "events"
+# GitHub rejects pushes containing any file over 100 MB; fail the render well before that.
+MAX_FILE_BYTES = 50 * 1024 * 1024
+JSON_SEPARATORS = (",", ":")
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 NOMINATIM_HEADERS = {"User-Agent": "meetupmap/0.1 (github.com/notanotherpizza/meetup-map)"}
 
@@ -150,6 +154,9 @@ def build_upcoming_events(events_df: pd.DataFrame, groups_df: pd.DataFrame) -> l
     cutoff = now + timedelta(days=90)
     ev = events_df.copy()
     ev["starts_at"] = pd.to_datetime(ev["starts_at"], utc=True, errors="coerce")
+    bad_dates = int((ev["starts_at"].isna() & (ev["status"] == "upcoming")).sum())
+    if bad_dates:
+        log.warning("Dropping %d upcoming events with a missing or unparseable starts_at", bad_dates)
     upcoming = ev[
         (ev["status"] == "upcoming") &
         ev["starts_at"].notna() &
@@ -293,11 +300,124 @@ def groups_to_js(groups: list[dict], colour_map: dict[str, str]) -> str:
             "geocode_source": geocode_source,
             "event_status":   event_status,
         })
-    return json.dumps(features, ensure_ascii=False, default=str)
+    return dump_json(features)
 
 
-def events_to_js(events: list[dict]) -> str:
-    return json.dumps(events, ensure_ascii=False, default=str)
+def dump_json(obj) -> str:
+    """Compact JSON for everything under docs/data/."""
+    return json.dumps(obj, ensure_ascii=False, default=str, separators=JSON_SEPARATORS)
+
+
+# ── Event sharding (one file per ISO week, UTC) ───────────────────────────────
+
+def meetup_event_url(group_id: str, event_id: str) -> str:
+    return f"https://www.meetup.com/{group_id}/events/{event_id}/"
+
+
+def slim_event(e: dict) -> dict:
+    """Drop fields the page can recover.
+
+    - status:     always "upcoming" (build_upcoming_events only emits those)
+    - group_name: looked up from groups.json by group_id
+    - event_url:  dropped only when it equals the Meetup pattern exactly. Luma
+                  URLs use slugs that appear in no other field, and ~17% of Meetup
+                  URLs differ in case or point at a different group slug, so those
+                  keep their stored value (the page prefers it when present).
+    """
+    out = {k: v for k, v in e.items() if k not in ("status", "group_name")}
+    url = out.get("event_url")
+    if not url or url == meetup_event_url(out["group_id"], out["id"]):
+        out.pop("event_url", None)
+    return out
+
+
+def iso_week_id(dt: datetime) -> str:
+    year, week, _ = dt.isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def week_bounds(week_id: str) -> tuple[date, date]:
+    """Monday and Sunday of an ISO week id such as '2026-W51'."""
+    year, week = week_id.split("-W")
+    monday = date.fromisocalendar(int(year), int(week), 1)
+    return monday, monday + timedelta(days=6)
+
+
+def _parse_utc(value) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def shard_events(events: list[dict]) -> tuple[dict[str, list[dict]], int]:
+    """Group events by ISO week of starts_at (UTC). Returns (shards, dropped_count).
+
+    Events with a missing or unparseable starts_at are dropped, not catch-all'd.
+    Each shard keeps the input order (already sorted by starts_at upstream).
+    """
+    shards: dict[str, list[dict]] = {}
+    dropped = 0
+    for e in events:
+        dt = _parse_utc(e.get("starts_at"))
+        if dt is None:
+            dropped += 1
+            continue
+        shards.setdefault(iso_week_id(dt), []).append(e)
+    return dict(sorted(shards.items())), dropped
+
+
+def default_shard_ids(shard_ids, now: datetime) -> list[str]:
+    """Shards overlapping the next 7 days from `now`, in week order."""
+    now = now.astimezone(timezone.utc)
+    wanted = {iso_week_id(now + timedelta(days=d)) for d in range(0, 8)}
+    return [sid for sid in sorted(shard_ids) if sid in wanted]
+
+
+def build_manifest(shards: dict[str, list[dict]], now: datetime) -> dict:
+    now = now.astimezone(timezone.utc)
+    entries = []
+    for sid, rows in shards.items():
+        start, end = week_bounds(sid)
+        entries.append({"id": sid, "file": f"{sid}.json",
+                        "from": start.isoformat(), "to": end.isoformat(), "count": len(rows)})
+    return {
+        "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "default": default_shard_ids(shards, now),
+        "shards": entries,
+    }
+
+
+def write_json_checked(path: Path, obj) -> int:
+    """Write compact JSON; refuse to write any file over MAX_FILE_BYTES."""
+    payload = dump_json(obj).encode("utf-8")
+    if len(payload) > MAX_FILE_BYTES:
+        raise RuntimeError(
+            f"{path} would be {len(payload) / 1e6:.1f} MB, over the {MAX_FILE_BYTES / 1e6:.0f} MB "
+            "per-file limit (GitHub rejects files over 100 MB). Shard more finely or slim the records."
+        )
+    path.write_bytes(payload)
+    log.info("Written %s (%.1f KB)", path, len(payload) / 1024)
+    return len(payload)
+
+
+def write_event_shards(events: list[dict], events_dir: Path, now: datetime) -> dict:
+    """Clear events_dir, then write one slimmed shard per ISO week plus index.json."""
+    shutil.rmtree(events_dir, ignore_errors=True)
+    events_dir.mkdir(parents=True)
+    shards, dropped = shard_events([slim_event(e) for e in events])
+    if dropped:
+        log.warning("Dropped %d events with a missing or unparseable starts_at", dropped)
+    for sid, rows in shards.items():
+        write_json_checked(events_dir / f"{sid}.json", rows)
+    manifest = build_manifest(shards, now)
+    write_json_checked(events_dir / "index.json", manifest)
+    log.info("Event shards: %d files, %d events, default=%s",
+             len(shards), sum(len(r) for r in shards.values()), manifest["default"])
+    return manifest
 
 
 # ── HTML rendering (unchanged) ─────────────────────────────────────────────────
@@ -734,23 +854,25 @@ def main() -> None:
     generated_at  = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     colour_map    = {n["name"]: n["colour"] for n in networks}
     groups_json   = groups_to_js(groups, colour_map)
-    events_json   = events_to_js(events)
-    networks_json = json.dumps(networks)
+    networks_json = dump_json(networks)
 
     # ── Static data artifacts (lazy-loaded by map pages) ──────────────────
     data_dir = DOCS_DIR / "data"
     data_dir.mkdir(exist_ok=True)
 
+    if len(groups_json.encode("utf-8")) > MAX_FILE_BYTES:
+        raise RuntimeError("docs/data/groups.json exceeds the per-file size limit")
     (data_dir / "groups.json").write_text(groups_json, encoding="utf-8")
     log.info("Written docs/data/groups.json (%.1f KB)", len(groups_json) / 1024)
 
-    (data_dir / "events.json").write_text(events_json, encoding="utf-8")
-    log.info("Written docs/data/events.json (%.1f KB)", len(events_json) / 1024)
+    # Sharded events replace the old single events.json (which outgrew GitHub's 100 MB limit)
+    (data_dir / "events.json").unlink(missing_ok=True)
+    write_event_shards(events, EVENTS_DIR, datetime.now(timezone.utc))
 
     (data_dir / "networks.json").write_text(networks_json, encoding="utf-8")
     log.info("Written docs/data/networks.json")
 
-    place_bounds_json = json.dumps(place_bounds)
+    place_bounds_json = dump_json(place_bounds)
     (data_dir / "place_bounds.json").write_text(place_bounds_json, encoding="utf-8")
     log.info("Written docs/data/place_bounds.json")
 

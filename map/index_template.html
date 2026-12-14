@@ -273,8 +273,27 @@ try { NETWORKS = __NETWORKS__; } catch(e) { console.warn('NETWORKS not injected:
 // GROUPS and EVENTS are loaded lazily from static data files
 let GROUPS     = [];
 let EVENTS     = [];
+let GROUP_BY_ID = {};   // group_id -> group, built once groups.json arrives
+// Events are sharded by ISO week (data/events/index.json lists the shards).
+// The manifest's `default` shards load first; the rest load on demand.
+let SHARD_MANIFEST = { default: [], shards: [] };
+const SHARD_LOADED  = new Set();   // shard ids already fetched (or attempted)
+let _shardsPending  = null;        // in-flight promise loading the remaining shards
 let _dataReady = false;
 let CITY_COORDS = null; // loaded lazily from cities.json on first geo search
+
+// Events no longer carry group_name / status / (usually) event_url — recover them.
+function groupNameOf(item) {
+  if (item.group_name) return item.group_name;
+  const g = item.group_id && GROUP_BY_ID[item.group_id];
+  return g ? g.name : '';
+}
+function eventUrlOf(e) {
+  // Stored value wins (Luma, and Meetup URLs that differ from the pattern);
+  // otherwise rebuild the canonical Meetup URL.
+  if (e.event_url) return e.event_url;
+  return e.group_id && e.id ? `https://www.meetup.com/${e.group_id}/events/${e.id}/` : '';
+}
 
 // ── State ─────────────────────────────────────────────────────────────────
 let currentView  = 'list';
@@ -560,7 +579,7 @@ function matchTerm(item, t, _locOnly) {
   // Text match
   const allFields = [item.name || item.title || '', item.city || '',
                      item.country || '', item.network || item.pro_network || '',
-                     item.group_name || ''].join(' ');
+                     groupNameOf(item)].join(' ');
   if (t.includes(' ')) {
     return t.split(/\s+/).every(word =>
       new RegExp('\\b' + word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(allFields)
@@ -575,7 +594,7 @@ function scoreOneTerm(item, t) {
     [(item.city || '').toLowerCase(), 2],
     [(item.country || '').toLowerCase(), 2],
     [(item.network || item.pro_network || '').toLowerCase(), 1],
-    [(item.group_name || '').toLowerCase(), 2],
+    [groupNameOf(item).toLowerCase(), 2],
   ];
   if (t.includes(' ')) {
     // Score = sum of individual word scores
@@ -798,16 +817,16 @@ function renderGroup(g) {
 
 function renderEvent(e) {
   const title     = hl(e.title);
-  const groupName = hl(e.group_name || e.group_id || '');
+  const groupName = hl(groupNameOf(e) || e.group_id || '');
   const date      = e.starts_at ? new Date(e.starts_at).toLocaleDateString('en-GB',
     { day:'numeric', month:'short', year:'numeric' }) : '';
-  const upTag     = e.status === 'upcoming' ? '<span class="tag upcoming">Upcoming</span>' : '';
+  const upTag     = '<span class="tag upcoming">Upcoming</span>';  // every event in the data is upcoming
   const onlineTag = e.is_online ? '<span class="tag online">Online</span>' : '';
   const loc       = [e.city, e.country || ''].filter(Boolean).join(', ');
   const crumb     = `notanother.pizza / events / ${e.id || ''}`;
   return `<div class="result-item">
     <div class="result-crumb">${crumb}</div>
-    <div class="result-title"><a href="${e.event_url || '#'}" target="_blank">${title}</a></div>
+    <div class="result-title"><a href="${eventUrlOf(e) || '#'}" target="_blank">${title}</a></div>
     <div class="result-snippet">
       ${groupName ? `<strong>${groupName}</strong>` : ''}
       ${date ? (groupName ? ' &middot; ' : '') + date : ''}
@@ -894,11 +913,11 @@ function renderMap(items) {
       });
       marker.bindPopup(`
         <div class="popup-name">${item.title}</div>
-        <div class="popup-meta">${item.group_name || item.group_id}</div>
+        <div class="popup-meta">${groupNameOf(item) || item.group_id}</div>
         ${date ? `<div class="popup-meta">${date}</div>` : ''}
         ${item.rsvp_count > 0 ? `<div class="popup-meta">${item.rsvp_count} RSVPs</div>` : ''}
         ${item.is_online ? `<div class="popup-meta">Online event</div>` : ''}
-        ${item.event_url ? `<div style="margin-top:5px"><a class="popup-url" href="${item.event_url}" target="_blank">View on Meetup</a></div>` : ''}
+        ${eventUrlOf(item) ? `<div style="margin-top:5px"><a class="popup-url" href="${eventUrlOf(item)}" target="_blank">View on Meetup</a></div>` : ''}
       `, { maxWidth: 240 });
       clusterGroup.addLayer(marker);
       latlngs.push([gl.lat, gl.lon]);
@@ -910,6 +929,30 @@ function renderMap(items) {
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────
+// Any query (text or date range) can match events outside the default shards,
+// so the remaining shards are fetched before searching.
+function unloadedShards() {
+  return SHARD_MANIFEST.shards.filter(s => !SHARD_LOADED.has(s.id));
+}
+
+function loadShards(ids) {
+  const byId = Object.fromEntries(SHARD_MANIFEST.shards.map(s => [s.id, s]));
+  const todo = ids.map(id => byId[id]).filter(s => s && !SHARD_LOADED.has(s.id));
+  todo.forEach(s => SHARD_LOADED.add(s.id));  // mark first so concurrent calls don't refetch
+  // A missing or broken shard must not break the page: treat it as empty.
+  return Promise.all(todo.map(s =>
+    fetch('data/events/' + s.file).then(r => r.ok ? r.json() : []).catch(() => [])
+  )).then(parts => { parts.forEach(rows => { for (const e of rows) EVENTS.push(e); }); });
+}
+
+function loadRemainingShards() {
+  if (!_shardsPending) {  // else: join the load already in flight
+    _shardsPending = loadShards(unloadedShards().map(s => s.id))
+      .finally(() => { _shardsPending = null; });
+  }
+  return _shardsPending;
+}
+
 function runSearch() {
   if (!_dataReady) return;
   currentPage = 1;
@@ -920,6 +963,13 @@ function runSearch() {
   listEl.innerHTML = '';
   noRes.style.display = 'none';
   document.getElementById('pagination').innerHTML = '';
+
+  const type = document.getElementById('filter-type').value;
+  if (currentAst && type !== 'groups' && (unloadedShards().length || _shardsPending)) {
+    document.getElementById('stats-text').innerHTML = 'Loading more events…';
+    loadRemainingShards().then(() => runSearch());
+    return;
+  }
 
   setTimeout(() => {
     const items = getResults();
@@ -1104,12 +1154,15 @@ document.getElementById('qb-search-btn').addEventListener('click', () => { syncU
 
   Promise.all([
     fetch('data/groups.json').then(r => r.json()),
-    fetch('data/events.json').then(r => r.json()).catch(() => []),
-  ]).then(([groups, events]) => {
+    fetch('data/events/index.json').then(r => r.json()).catch(() => ({ default: [], shards: [] })),
+  ]).then(([groups, manifest]) => {
     GROUPS = groups;
-    EVENTS = events;
+    SHARD_MANIFEST = { default: manifest.default || [], shards: manifest.shards || [] };
+    return loadShards(SHARD_MANIFEST.default).then(() => groups);
+  }).then(groups => {
     // Re-build group lookup tables
     GROUPS.forEach(g => {
+      GROUP_BY_ID[g.id] = g;
       if (g.lat && g.lon) groupLatLon[g.id] = { lat: g.lat, lon: g.lon, color: g.color };
       groupNetwork[g.id]  = g.network;
       groupPlatform[g.id] = g.platform;

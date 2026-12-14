@@ -15,6 +15,8 @@ concurrency:
 
 permissions:
   contents: write
+  pages: write      # deploy-pages
+  id-token: write   # deploy-pages
 
 jobs:
   render:
@@ -35,10 +37,41 @@ jobs:
           DOWNLOAD_API: ${{ secrets.DOWNLOAD_API }}
         run: python -m map.render
 
-      - name: Commit map
+      # Until the repo's Pages source is switched to "GitHub Actions", keep committing
+      # the rendered docs/ to main. Set the repository variable PAGES_DEPLOY=true
+      # (Settings > Secrets and variables > Actions > Variables) to switch over.
+      - name: Commit map (branch-based Pages)
+        if: vars.PAGES_DEPLOY != 'true'
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add docs/ map/place_bounds_cache.json
           git diff --staged --quiet || git commit -m "chore: render map $(date -u '+%Y-%m-%dT%H:%M UTC')"
           git push
+
+      # Pages-Actions mode: only the geocoding cache is committed; docs/ is deployed as an artifact.
+      - name: Commit place bounds cache
+        if: vars.PAGES_DEPLOY == 'true'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add map/place_bounds_cache.json
+          git diff --staged --quiet || git commit -m "chore: update place bounds cache $(date -u '+%Y-%m-%dT%H:%M UTC')"
+          git push
+
+      - name: Upload Pages artifact
+        if: vars.PAGES_DEPLOY == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs
+
+  deploy:
+    needs: render
+    if: vars.PAGES_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
